@@ -1,0 +1,286 @@
+#!/bin/env bash
+
+# TODO: Utiliser /tmp/ pour les fichiers de connexion
+# TODO: Lock files while operation -> e.g. do_add_to_conndb
+
+## Global variables
+declare user
+declare machine
+declare id # ID for connection
+declare -a context
+declare -a command
+
+## Utilities
+# TODO: commande "help" qui donne des infos sur chaque fonction dispo (+ de détail si en argument)
+do_help() {
+    echo "NOT FULLY IMPLEMENTED"
+    sed -n '/[^)*]\+)[^;]*;;$/s/\([" '$'\t'']*\|).*$\)//gp' $0 # Does not show lines with comment
+    return 0
+}
+
+do_read_messages() {
+    if [ -f "msg/$id:$user:$machine" ];then
+	cat "msg/$id:$user:$machine"
+	rm "msg/$id:$user:$machine"
+    fi
+    if [ -f "msg/*:$user:*" ];then
+	cat "msg/*:$user:*"
+	rm "msg/*:$user:*"
+    fi
+}
+
+do_add_to_conndb() {
+    local max_id=$(cut -d: -f1 users/conndb | tail -n 1)
+    id=$(($max_id + 1))
+    echo "$id:$user:$machine:$(date -Iseconds)" >> users/conndb
+}
+
+do_remove_from_conndb() {
+    sed -i "/^$id:$user:$machine:.*/d" users/conndb
+    return $?
+}
+
+do_exit() {
+    #echo ${#context[@]} ${context[@]} #DEBUG
+    do_read_messages # Au cas où
+    if [ ${#context[@]} -eq 1 ]; then
+	do_remove_from_conndb
+	echo "Exiting..."
+	exit 0
+    else
+	do_remove_from_conndb
+	unset context[-1]
+	user=$(echo "${context[-1]}" | cut -d: -f1)
+	machine=$(echo "${context[-1]}" | cut -d: -f2)
+	id=$(echo "${context[-1]}" | cut -d: -f3)
+    fi
+}
+
+do_connect() {
+    local machine_to=$1
+    local user_to=$2
+    local does_user_exist=$(sed -n "/^$user_to:/p" users/users | cut -d: -f1)
+    local user_to_password=$(sed -n "/^$user_to:/p" users/users | cut -d: -f2)
+    if [ "$user_to" != "$does_user_exist" ] || [ -z "$does_user_exist" ];then
+        echo "User \"$user_to\" does not exist"
+        return 1
+    elif [ "$machine_to" == "hostroot" ] && [ "$user_to" == "admin" ];then
+	:
+    elif [ -f "vms/$machine_to" ];then
+	local can_user_connect=$(head -n 1 "vms/$machine_to" | cut -d: -f1- --output-delimiter=$'\n' | sed -n "/\(^\*$\|^$user_to$\)/p")
+	if [ "$can_user_connect" != "*" ] && [ "$can_user_connect" != "$user_to" ];then
+	    echo "User \"$user_to\" is not allowed to connect to \"$machine_to\""
+	    return 2
+	fi
+    else
+	echo "Machine \"$machine_to\" does not exist"
+	return 3
+    fi
+
+    # IF user = user_to -> pas de mdp à mettre
+    read -s -a password -p "Password: "
+    if [ "$user_to_password" == "$(echo ${password[*]} | sha256sum | cut -d' ' -f1)" ]; then
+        user="$user_to"
+        machine="$machine_to"
+	do_add_to_conndb
+        context+=( "$user_to:$machine_to:$id" )
+        echo -e "\nHello $user!"
+        return 0
+    else
+        echo -e "\nPassword is incorrect"
+        return 4
+    fi
+}
+
+do_admin() {
+    do_connect "hostroot" "admin"
+    return $?
+}
+
+## User fonctions
+do_who() {
+    # Renvoie tous les users connectés à cette machine (ATTENTION, un user peut être co plusieurs fois) avec la date de connexion
+    echo "ID : USER : MACHINE : CONNECTION DATE"
+    sed -n "/^[^:]*:[^:]*:$machine:/p" users/conndb
+}
+
+do_rusers() {
+    # Affiche la liste des users connectés sur le réseau entier (who mais pour tts les machines)
+    echo "ID : USER : MACHINE : CONNECTION DATE"
+    cat users/conndb
+}
+
+do_rhost() {
+    # Affiche tts les machines existantes
+    find vms/ -type f -printf "%f\n"
+    return $?
+}
+
+do_rconnect() {
+    # Permet à l'utilisateur de se co à une autre machine
+    # (Si celui-ci a le droit bien sûr)
+    if [ -n "$1" ]; then
+	do_connect $1 $user
+	return $?
+    else
+	echo "rconnect: No machine specified"
+	return 1
+    fi
+}
+
+do_su() {
+    # Change d'utilisateur sur la machine actuel
+    if [ -n "$1" ]; then
+	do_connect $machine $1
+	return $?
+    else
+	echo "su: No user specified"
+	return 1
+    fi
+}
+
+do_passwd() {
+    # Permet à l'utilisateur de changer de mot de passe
+    local user_password="$(sed -n "/^$user:/p" users/users | cut -d: -f2)"
+    read -s -a password -p "Current password: "
+    echo ""
+    if [ "$user_password" == "$(echo ${password[*]} | sha256sum | cut -d' ' -f1)" ]; then
+        echo "Password correct"
+	while true; do
+	    read -s -a password_new -p "New password: "
+	    echo ""
+	    read -s -a password_confirm -p "Confirm new password: "
+	    echo ""
+	    [[ "${password_new[*]}" != "${password_confirm[*]}" ]] && echo "Given passwords didn't match, try again" || break
+	done
+	sed -i "/^$user:/s/:[^:]*:/:$(echo ${password_confirm[*]} | sha256sum | cut -d' ' -f1):/" users/users
+	if [ "$?" == "0" ];then
+	    echo "Your password was changed succesfully!"
+            return 0
+	else
+	    echo "passwd: Could not modify users file"
+	    return 1
+	fi
+    else
+        echo "Password is incorrect"
+        return 4
+    fi
+}
+
+do_finger() {
+    # TODO: Implémenter
+    # Affiche les éléments complémentaires de l'utilisateur (ou ts fautes d'arguments)
+    echo "NOT IMPLEMENTED"
+}
+
+do_write() {
+    # Envoie un message à l'utilisateur connecté sur une machine donnée
+    shift 1 # Enlève "write"
+    local user_at_machine="$1"
+    local user_to_message=$(echo "$user_at_machine" | cut -d@ -f1)
+    local machine_to_message=$(echo "$user_at_machine" | cut -d@ -f2)
+    shift 1 # $2 -> $1 etc...
+    local message="$*"
+    local connection=$(sed -n "/^[0-9]\+:$user_to_message:$machine_to_message:.*/p" users/conndb)
+    local conn=""
+    for conn in $connection;do
+	echo -e "$user@$machine wrote you a message at $(date -Iminutes)\n$message\n" >> msg/$(echo "$conn" | cut -d: -f1-3)
+    done
+    if [ -z "$conn" ];then
+	echo "Could not find $user_at_machine"
+	return 1
+    else
+	echo "Message sent!"
+	return 0
+    fi
+}
+
+## Admin functions
+do_host() {
+    # TODO: Implémenter
+    # Créer ou supprimer une machine
+    echo "NOT IMPLEMENTED"
+}
+
+do_user() {
+    # TODO: Implémenter
+    # Créer ou supprimer un user
+    echo "NOT IMPLEMENTED"
+}
+
+do_wall() {
+    # wall    :Envoie de message vers ts les users connectés
+    # wall -n :Envoie de message vers tt le monde (dont user déco)
+    shift 1 # Enlève "wall"
+    if [ "$1" == "-n" ];then
+	#do_write but to all users
+	shift 1 # Enlève "-n"
+	local message="$*"
+	local connection=$(awk 'BEGIN {FS=":"}; $1!="admin" {print "*:"$1":*"}' users/users)
+	for conn in $connection;do
+	    echo -e "$user@$machine wrote you a message at $(date -Iminutes)\n$message\n" >> msg/$conn
+	done
+	echo "Message sent!"
+	return 0
+    else
+	#do_write but to all CONNECTED users
+	local message="$*"
+        local connection=$(awk 'BEGIN {FS=":"}; $2!="admin" {print $1":"$2":"$3}' users/conndb)
+	#echo $connection $machine_to_message $user_to_message #DEBUG
+	for conn in $connection;do
+	    echo -e "$user@$machine wrote you a message at $(date -Iminutes)\n$message\n" >> msg/$conn
+	done
+	echo "Message sent!"
+	return 0
+    fi
+}
+
+do_afinger() {
+    # TODO: Implémenter
+    # Permet de définir les informations d'un user (prénom, nom, etc.)
+    echo "NOT IMPLEMENTED"
+}
+
+
+
+## Program start
+if [ "$1" == "-admin" ]; then
+    do_admin
+    if [ $? -ne 0 ]; then
+	exit 0
+    fi
+elif [ "$1" == "-connect" ]; then
+    # TODO: vérif que $2 et $3 existe
+    do_connect $2 $3
+    if [ $? -ne 0 ]; then
+	exit 0
+    fi
+else
+    echo -e "Usage: rvsh OPTION\n\nPossible options:\n  -connect MACHINE USER   Attemps to connect to MACHINE as USER\n  -admin                  Allows an administrator to manage users and machines\n  -h, --help              Prints this message"
+    exit 0
+fi
+
+
+## Main loop (Read, Execute, Print, Loop -> REPL)
+# TODO: Lire les messages de l'utilisateur
+# TODO: Exposer les commandes de l'admin pour l'admin sur hostroot
+
+while(true)
+do
+    do_read_messages
+    read -a command -p "$user@$machine\$ "
+    case ${command[0]} in
+	"") :;;
+        "rconnect") do_rconnect ${command[1]};;
+	"rusers") do_rusers;;
+	"rhost") do_rhost;;
+	"passwd") do_passwd;;
+	"who") do_who;;
+	"write") do_write ${command[@]};;
+	"wall") do_wall ${command[@]};; # ADMIN
+        "su") do_su ${command[1]};;
+        "exit") do_exit;;
+        "help") do_help ${command[1]};;
+        *) echo "Unknown command: ${command[0]}";;
+    esac
+done
